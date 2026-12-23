@@ -248,6 +248,9 @@ export class RaceSyncService {
 
             const status = mapStatus(fullCard);
             const result = await RaceSyncService._upsertRacecard(fullCard, status, region);
+            if (status === "FINISHED") {
+              await RaceSyncService._upsertResults(fullCard);
+            }
             if (result === "created") created++;
             else updated++;
           } catch (err: any) {
