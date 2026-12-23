@@ -1,7 +1,6 @@
 import { prisma } from "../../../helpers/prisma.js";
 import { racingApiGateway } from "../../../sync/racing-api.gateway.js";
 
-// Helper to compute power score
 function calculatePower(
   total: number,
   first: number,
@@ -10,82 +9,154 @@ function calculatePower(
   fourth: number
 ): number {
   if (!total || total <= 0) return 0;
-  return (first * 4 + second * 3 + third * 2 + fourth * 1) / total;
+  return parseFloat(((first * 4 + second * 3 + third * 2 + fourth * 1) / total).toFixed(4));
+}
+
+function summarizeResults(results: Array<{ position: number; earnings?: number | null; race?: { date: Date } }>) {
+  const total = results.length;
+  const wins = results.filter((r) => r.position === 1).length;
+  const seconds = results.filter((r) => r.position === 2).length;
+  const thirds = results.filter((r) => r.position === 3).length;
+  const fourths = results.filter((r) => r.position === 4).length;
+  const totalEarnings = results.reduce((sum, r) => sum + (r.earnings ?? 0), 0);
+
+  const now = Date.now();
+  const ms30d = 30 * 24 * 60 * 60 * 1000;
+  const ms90d = 90 * 24 * 60 * 60 * 1000;
+  const r30 = results.filter((r) => r.race?.date && now - new Date(r.race.date).getTime() <= ms30d);
+  const r90 = results.filter((r) => r.race?.date && now - new Date(r.race.date).getTime() <= ms90d);
+
+  return {
+    total,
+    wins,
+    seconds,
+    thirds,
+    fourths,
+    totalEarnings,
+    runsLast30d: r30.length,
+    winsLast30d: r30.filter((r) => r.position === 1).length,
+    runsLast90d: r90.length,
+    winsLast90d: r90.filter((r) => r.position === 1).length,
+  };
+}
+
+function parseSpDecimal(val: any): number | null {
+  if (val === null || val === undefined) return null;
+  if (typeof val === "number") return isNaN(val) ? null : val;
+  const s = val.toString().trim();
+  if (s.includes("/")) {
+    const [num, den] = s.split("/").map(Number);
+    if (num > 0 && den > 0) return parseFloat((num / den + 1).toFixed(3));
+  }
+  const parsed = parseFloat(s);
+  return isNaN(parsed) ? null : parsed;
 }
 
 export class EnrichmentService {
   // ─────────────────────────────────────────────────────────────────────────────
-  // HORSE ENRICHMENT
+  // HORSE ENRICHMENT (API profile/pedigree + DB-aggregated career stats)
   // ─────────────────────────────────────────────────────────────────────────────
   static async enrichHorse(horseId: string, externalId: string): Promise<boolean> {
     try {
       console.log(`[Enrichment] Enriching horse: ${horseId} (API ID: ${externalId})`);
 
-      // 1. Fetch Pro profile
-      const profile = await racingApiGateway.fetchHorseProProfile(externalId);
-      
-      // 2. Fetch career results (for wins/runs calculation)
-      const resultsData = await racingApiGateway.fetchHorseResults(externalId, 100);
-      const results: any[] = resultsData?.results ?? [];
-
-      const totalRaces = results.length;
-      const wins = results.filter((r) => parseInt(r.position, 10) === 1).length;
-      const seconds = results.filter((r) => parseInt(r.position, 10) === 2).length;
-      const thirds = results.filter((r) => parseInt(r.position, 10) === 3).length;
-      const fourths = results.filter((r) => parseInt(r.position, 10) === 4).length;
-
-      let totalEarnings = 0;
-      results.forEach((r) => {
-        const prize = r.prize ? parseFloat(r.prize.toString().replace(/[^0-9.]/g, "")) : 0;
-        if (prize > 0) {
-          const pos = parseInt(r.position, 10);
-          if (pos === 1) totalEarnings += prize * 0.60;
-          else if (pos === 2) totalEarnings += prize * 0.20;
-          else if (pos === 3) totalEarnings += prize * 0.12;
-          else if (pos === 4) totalEarnings += prize * 0.08;
+      let profile: any = {};
+      if (externalId && !externalId.startsWith("horse-")) {
+        try {
+          profile = (await racingApiGateway.fetchHorseProfile(externalId)) || {};
+        } catch {
+          // Profile may be unavailable on lower tiers or missing; proceed with DB stats
         }
+      }
+
+      let pedigree: any = {};
+      if (externalId && !externalId.startsWith("horse-")) {
+        try {
+          pedigree = (await racingApiGateway.fetchHorsePedigree(externalId)) || {};
+        } catch {
+          // Pedigree endpoint optional if already populated from runner
+        }
+      }
+
+      const pedObj = pedigree?.pedigree && typeof pedigree.pedigree === "object" ? pedigree.pedigree : pedigree;
+      const sireName = profile.sire || pedObj?.sire?.name || (typeof pedObj?.sire === "string" ? pedObj.sire : undefined);
+      const sireExtId = (profile.sire_id ?? pedObj?.sire?.bloodstock_id ?? pedObj?.sire_id)?.toString() || undefined;
+      const damName = profile.dam || pedObj?.dam?.name || (typeof pedObj?.dam === "string" ? pedObj.dam : undefined);
+      const damExtId = (profile.dam_id ?? pedObj?.dam?.bloodstock_id ?? pedObj?.dam_id)?.toString() || undefined;
+      const damSireName =
+        profile.damsire || pedObj?.damsire?.name || pedObj?.dam_sire?.name ||
+        (typeof pedObj?.damsire === "string" ? pedObj.damsire : undefined);
+      const damSireExtId =
+        (profile.damsire_id ?? pedObj?.damsire?.bloodstock_id ?? pedObj?.dam_sire?.bloodstock_id ?? pedObj?.damsire_id ?? pedObj?.dam_sire_id)?.toString() ||
+        undefined;
+
+      // Aggregate career stats from our PostgreSQL RaceResult table
+      const dbResults = await prisma.raceResult.findMany({
+        where: { horseId },
+        include: { race: { select: { date: true } } },
       });
+      const stats = summarizeResults(dbResults);
 
-      // 3. Fetch distance analysis
-      let distanceAnalysis = null;
-      try {
-        distanceAnalysis = await racingApiGateway.fetchHorseDistanceTimesAnalysis(externalId);
-      } catch (e) {}
-
-      // 4. Update Horse
       await prisma.horse.updateMany({
         where: { id: horseId },
         data: {
-          age: profile.dob ? new Date().getFullYear() - new Date(profile.dob).getFullYear() : undefined,
+          age: profile.dob
+            ? new Date().getFullYear() - new Date(profile.dob).getFullYear()
+            : profile.age
+            ? parseInt(profile.age, 10)
+            : undefined,
           sex: profile.sex || undefined,
           sexCode: profile.sex_code || undefined,
           dob: profile.dob || undefined,
           breeder: profile.breeder || undefined,
-          sireId: profile.sire_id?.toString() || undefined,
-          damId: profile.dam_id?.toString() || undefined,
-          damSireId: profile.damsire_id?.toString() || undefined,
-          totalRaces,
-          wins,
-          seconds,
-          thirds,
-          fourths,
-          totalEarnings,
-          distanceAnalysis: distanceAnalysis || undefined,
+          sireId: sireExtId,
+          sireName,
+          damId: damExtId,
+          damName,
+          damSireId: damSireExtId,
+          damSireName,
+          totalRaces: stats.total,
+          wins: stats.wins,
+          seconds: stats.seconds,
+          thirds: stats.thirds,
+          fourths: stats.fourths,
+          totalEarnings: stats.totalEarnings,
+          runsLast30d: stats.runsLast30d,
+          winsLast30d: stats.winsLast30d,
+          runsLast90d: stats.runsLast90d,
+          winsLast90d: stats.winsLast90d,
           enrichedAt: new Date(),
-          enrichedSource: "api",
+          enrichedSource: "db+api",
         },
       });
 
-      // 5. Recursively enrich Sire / Dam / DamSire if external ID is retrieved
-      if (profile.sire_id && profile.sire) {
-        await EnrichmentService.enrichSire(profile.sire_id.toString(), profile.sire);
-      }
-      if (profile.dam_id && profile.dam) {
-        await EnrichmentService.enrichDam(profile.dam_id.toString(), profile.dam);
-      }
-      if (profile.damsire_id && profile.damsire) {
-        await EnrichmentService.enrichDamSire(profile.damsire_id.toString(), profile.damsire);
-      }
+      // Recompute pedigree offspring stats from DB
+      const horse = await prisma.horse.findUnique({
+        where: { id: horseId },
+        select: {
+          sireId: true,
+          sireName: true,
+          damId: true,
+          damName: true,
+          damSireId: true,
+          damSireName: true,
+        },
+      });
+
+      const sName = sireName || horse?.sireName;
+      const sExt = sireExtId || horse?.sireId || (sName ? `sire-${sName.toLowerCase().replace(/[^a-z0-9]/g, "-")}` : "");
+      if (sName && sExt) await EnrichmentService.enrichSire(sExt, sName);
+
+      const dName = damName || horse?.damName;
+      const dExt = damExtId || horse?.damId || (dName ? `dam-${dName.toLowerCase().replace(/[^a-z0-9]/g, "-")}` : "");
+      if (dName && dExt) await EnrichmentService.enrichDam(dExt, dName);
+
+      const dsName = damSireName || horse?.damSireName;
+      const dsExt =
+        damSireExtId ||
+        horse?.damSireId ||
+        (dsName ? `damsire-${dsName.toLowerCase().replace(/[^a-z0-9]/g, "-")}` : "");
+      if (dsName && dsExt) await EnrichmentService.enrichDamSire(dsExt, dsName);
 
       return true;
     } catch (error: any) {
@@ -95,7 +166,7 @@ export class EnrichmentService {
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
-  // PEDIGREE ENRICHMENT (Sire / Dam / DamSire)
+  // PEDIGREE ENRICHMENT (DB-aggregated offspring 1st–4th stats)
   // ─────────────────────────────────────────────────────────────────────────────
   static async enrichSire(externalId: string, name: string): Promise<boolean> {
     try {
@@ -110,50 +181,40 @@ export class EnrichmentService {
         }
       }
 
-      // Fetch offspring results
-      const resultsData = await racingApiGateway.fetchSireResults(externalId, 100);
-      const results: any[] = resultsData?.results ?? [];
+      const offspringResults = await prisma.raceResult.findMany({
+        where: {
+          horse: {
+            OR: [{ sireModelId: sire.id }, { sireName: { equals: name, mode: "insensitive" } }],
+          },
+        },
+        select: { position: true },
+      });
 
-      const totalOffspring = results.length;
-      const wins = results.filter((r) => parseInt(r.position, 10) === 1).length;
-      const seconds = results.filter((r) => parseInt(r.position, 10) === 2).length;
-      const thirds = results.filter((r) => parseInt(r.position, 10) === 3).length;
-      const fourths = results.filter((r) => parseInt(r.position, 10) === 4).length;
-
-      const power = calculatePower(totalOffspring, wins, seconds, thirds, fourths);
-
-      let distanceAnalysis = null;
-      try {
-        distanceAnalysis = await racingApiGateway.fetchSireDistanceAnalysis(externalId);
-      } catch (e) {}
-
-      let classAnalysis = null;
-      try {
-        classAnalysis = await racingApiGateway.fetchSireClassAnalysis(externalId);
-      } catch (e) {}
+      const stats = summarizeResults(offspringResults);
+      const power = calculatePower(stats.total, stats.wins, stats.seconds, stats.thirds, stats.fourths);
+      const winRate = stats.total > 0 ? stats.wins / stats.total : 0;
+      const placeRate =
+        stats.total > 0 ? (stats.wins + stats.seconds + stats.thirds) / stats.total : 0;
 
       await prisma.sire.update({
         where: { id: sire.id },
         data: {
           externalId,
-          totalOffspring,
-          wins,
-          seconds,
-          thirds,
-          fourths,
-          winRate: totalOffspring > 0 ? wins / totalOffspring : 0,
-          placeRate: totalOffspring > 0 ? (wins + seconds + thirds) / totalOffspring : 0,
+          totalOffspring: stats.total,
+          wins: stats.wins,
+          seconds: stats.seconds,
+          thirds: stats.thirds,
+          fourths: stats.fourths,
+          winRate,
+          placeRate,
           power,
-          distanceAnalysis: distanceAnalysis || undefined,
-          classAnalysis: classAnalysis || undefined,
           enrichedAt: new Date(),
         },
       });
 
-      // Update all horses that have this sire
       await prisma.horse.updateMany({
-        where: { sireName: name },
-        data: { sirePower: power, sireModelId: sire.id },
+        where: { sireName: { equals: name, mode: "insensitive" } },
+        data: { sirePower: power, sirePlaceRate: placeRate, sireModelId: sire.id },
       });
 
       return true;
@@ -176,48 +237,40 @@ export class EnrichmentService {
         }
       }
 
-      const resultsData = await racingApiGateway.fetchDamResults(externalId, 100);
-      const results: any[] = resultsData?.results ?? [];
+      const progenyResults = await prisma.raceResult.findMany({
+        where: {
+          horse: {
+            OR: [{ damModelId: dam.id }, { damName: { equals: name, mode: "insensitive" } }],
+          },
+        },
+        select: { position: true },
+      });
 
-      const totalProgeny = results.length;
-      const wins = results.filter((r) => parseInt(r.position, 10) === 1).length;
-      const seconds = results.filter((r) => parseInt(r.position, 10) === 2).length;
-      const thirds = results.filter((r) => parseInt(r.position, 10) === 3).length;
-      const fourths = results.filter((r) => parseInt(r.position, 10) === 4).length;
-
-      const power = calculatePower(totalProgeny, wins, seconds, thirds, fourths);
-
-      let distanceAnalysis = null;
-      try {
-        distanceAnalysis = await racingApiGateway.fetchDamDistanceAnalysis(externalId);
-      } catch (e) {}
-
-      let classAnalysis = null;
-      try {
-        classAnalysis = await racingApiGateway.fetchDamClassAnalysis(externalId);
-      } catch (e) {}
+      const stats = summarizeResults(progenyResults);
+      const power = calculatePower(stats.total, stats.wins, stats.seconds, stats.thirds, stats.fourths);
+      const winRate = stats.total > 0 ? stats.wins / stats.total : 0;
+      const placeRate =
+        stats.total > 0 ? (stats.wins + stats.seconds + stats.thirds) / stats.total : 0;
 
       await prisma.dam.update({
         where: { id: dam.id },
         data: {
           externalId,
-          totalProgeny,
-          wins,
-          seconds,
-          thirds,
-          fourths,
-          winRate: totalProgeny > 0 ? wins / totalProgeny : 0,
-          placeRate: totalProgeny > 0 ? (wins + seconds + thirds) / totalProgeny : 0,
+          totalProgeny: stats.total,
+          wins: stats.wins,
+          seconds: stats.seconds,
+          thirds: stats.thirds,
+          fourths: stats.fourths,
+          winRate,
+          placeRate,
           power,
-          distanceAnalysis: distanceAnalysis || undefined,
-          classAnalysis: classAnalysis || undefined,
           enrichedAt: new Date(),
         },
       });
 
       await prisma.horse.updateMany({
-        where: { damName: name },
-        data: { damPower: power, damModelId: dam.id },
+        where: { damName: { equals: name, mode: "insensitive" } },
+        data: { damPower: power, damPlaceRate: placeRate, damModelId: dam.id },
       });
 
       return true;
@@ -240,48 +293,43 @@ export class EnrichmentService {
         }
       }
 
-      const resultsData = await racingApiGateway.fetchDamSireResults(externalId, 100);
-      const results: any[] = resultsData?.results ?? [];
+      const offspringResults = await prisma.raceResult.findMany({
+        where: {
+          horse: {
+            OR: [
+              { damSireModelId: damSire.id },
+              { damSireName: { equals: name, mode: "insensitive" } },
+            ],
+          },
+        },
+        select: { position: true },
+      });
 
-      const totalOffspring = results.length;
-      const wins = results.filter((r) => parseInt(r.position, 10) === 1).length;
-      const seconds = results.filter((r) => parseInt(r.position, 10) === 2).length;
-      const thirds = results.filter((r) => parseInt(r.position, 10) === 3).length;
-      const fourths = results.filter((r) => parseInt(r.position, 10) === 4).length;
-
-      const power = calculatePower(totalOffspring, wins, seconds, thirds, fourths);
-
-      let distanceAnalysis = null;
-      try {
-        distanceAnalysis = await racingApiGateway.fetchDamSireDistanceAnalysis(externalId);
-      } catch (e) {}
-
-      let classAnalysis = null;
-      try {
-        classAnalysis = await racingApiGateway.fetchDamSireClassAnalysis(externalId);
-      } catch (e) {}
+      const stats = summarizeResults(offspringResults);
+      const power = calculatePower(stats.total, stats.wins, stats.seconds, stats.thirds, stats.fourths);
+      const winRate = stats.total > 0 ? stats.wins / stats.total : 0;
+      const placeRate =
+        stats.total > 0 ? (stats.wins + stats.seconds + stats.thirds) / stats.total : 0;
 
       await prisma.damSire.update({
         where: { id: damSire.id },
         data: {
           externalId,
-          totalOffspring,
-          wins,
-          seconds,
-          thirds,
-          fourths,
-          winRate: totalOffspring > 0 ? wins / totalOffspring : 0,
-          placeRate: totalOffspring > 0 ? (wins + seconds + thirds) / totalOffspring : 0,
+          totalOffspring: stats.total,
+          wins: stats.wins,
+          seconds: stats.seconds,
+          thirds: stats.thirds,
+          fourths: stats.fourths,
+          winRate,
+          placeRate,
           power,
-          distanceAnalysis: distanceAnalysis || undefined,
-          classAnalysis: classAnalysis || undefined,
           enrichedAt: new Date(),
         },
       });
 
       await prisma.horse.updateMany({
-        where: { damSireName: name },
-        data: { damSirePower: power, damSireModelId: damSire.id },
+        where: { damSireName: { equals: name, mode: "insensitive" } },
+        data: { damSirePower: power, damSirePlaceRate: placeRate, damSireModelId: damSire.id },
       });
 
       return true;
@@ -292,57 +340,30 @@ export class EnrichmentService {
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
-  // JOCKEY ENRICHMENT
+  // JOCKEY ENRICHMENT (DB-aggregated from RaceResult)
   // ─────────────────────────────────────────────────────────────────────────────
-  static async enrichJockey(jockeyId: string, externalId: string): Promise<boolean> {
+  static async enrichJockey(jockeyId: string, _externalId: string): Promise<boolean> {
     try {
-      console.log(`[Enrichment] Enriching jockey: ${jockeyId}`);
+      console.log(`[Enrichment] Aggregating DB stats for jockey: ${jockeyId}`);
 
-      const resultsData = await racingApiGateway.fetchJockeyResults(externalId, 100);
-      const results: any[] = resultsData?.results ?? [];
-
-      const totalRides = results.length;
-      const wins = results.filter((r) => parseInt(r.position, 10) === 1).length;
-      const seconds = results.filter((r) => parseInt(r.position, 10) === 2).length;
-      const thirds = results.filter((r) => parseInt(r.position, 10) === 3).length;
-      const fourths = results.filter((r) => parseInt(r.position, 10) === 4).length;
-
-      // 30 days form
-      const thirtyDaysAgo = new Date();
-      thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-      const results30d = results.filter((r) => new Date(r.date) >= thirtyDaysAgo);
-      const ridesLast30d = results30d.length;
-      const winsLast30d = results30d.filter((r) => parseInt(r.position, 10) === 1).length;
-
-      // Course, distance, trainer analyses
-      let courseAnalysis = null;
-      try { courseAnalysis = await racingApiGateway.fetchJockeyCourseAnalysis(externalId); } catch (e) {}
-
-      let distanceAnalysis = null;
-      try { distanceAnalysis = await racingApiGateway.fetchJockeyDistanceAnalysis(externalId); } catch (e) {}
-
-      let trainerAnalysis = null;
-      try { trainerAnalysis = await racingApiGateway.fetchJockeyTrainerAnalysis(externalId); } catch (e) {}
-
-      let ownerAnalysis = null;
-      try { ownerAnalysis = await racingApiGateway.fetchJockeyOwnerAnalysis(externalId); } catch (e) {}
+      const results = await prisma.raceResult.findMany({
+        where: { jockeyId },
+        include: { race: { select: { date: true } } },
+      });
+      const stats = summarizeResults(results);
 
       await prisma.jockey.updateMany({
         where: { id: jockeyId },
         data: {
-          totalRides,
-          wins,
-          seconds,
-          thirds,
-          fourths,
-          ridesLast30d,
-          winsLast30d,
-          courseAnalysis: courseAnalysis || undefined,
-          distanceAnalysis: distanceAnalysis || undefined,
-          trainerAnalysis: trainerAnalysis || undefined,
-          ownerAnalysis: ownerAnalysis || undefined,
+          totalRides: stats.total,
+          wins: stats.wins,
+          seconds: stats.seconds,
+          thirds: stats.thirds,
+          fourths: stats.fourths,
+          ridesLast30d: stats.runsLast30d,
+          winsLast30d: stats.winsLast30d,
           enrichedAt: new Date(),
-          enrichedSource: "api",
+          enrichedSource: "db",
         },
       });
 
@@ -354,57 +375,41 @@ export class EnrichmentService {
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
-  // TRAINER ENRICHMENT
+  // TRAINER ENRICHMENT (DB-aggregated from RaceEntry + RaceResult)
   // ─────────────────────────────────────────────────────────────────────────────
-  static async enrichTrainer(trainerId: string, externalId: string): Promise<boolean> {
+  static async enrichTrainer(trainerId: string, _externalId: string): Promise<boolean> {
     try {
-      console.log(`[Enrichment] Enriching trainer: ${trainerId}`);
+      console.log(`[Enrichment] Aggregating DB stats for trainer: ${trainerId}`);
 
-      const resultsData = await racingApiGateway.fetchTrainerResults(externalId, 100);
-      const results: any[] = resultsData?.results ?? [];
+      const entries = await prisma.raceEntry.findMany({
+        where: { trainerId },
+        select: { raceId: true, horseId: true },
+      });
 
-      const totalRuns = results.length;
-      const wins = results.filter((r) => parseInt(r.position, 10) === 1).length;
-      const seconds = results.filter((r) => parseInt(r.position, 10) === 2).length;
-      const thirds = results.filter((r) => parseInt(r.position, 10) === 3).length;
-      const fourths = results.filter((r) => parseInt(r.position, 10) === 4).length;
+      const results =
+        entries.length > 0
+          ? await prisma.raceResult.findMany({
+              where: {
+                OR: entries.map((e) => ({ raceId: e.raceId, horseId: e.horseId })),
+              },
+              include: { race: { select: { date: true } } },
+            })
+          : [];
 
-      // 30 days form
-      const thirtyDaysAgo = new Date();
-      thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-      const results30d = results.filter((r) => new Date(r.date) >= thirtyDaysAgo);
-      const runsLast30d = results30d.length;
-      const winsLast30d = results30d.filter((r) => parseInt(r.position, 10) === 1).length;
-
-      // Analyses
-      let courseAnalysis = null;
-      try { courseAnalysis = await racingApiGateway.fetchTrainerCourseAnalysis(externalId); } catch (e) {}
-
-      let distanceAnalysis = null;
-      try { distanceAnalysis = await racingApiGateway.fetchTrainerDistanceAnalysis(externalId); } catch (e) {}
-
-      let jockeyAnalysis = null;
-      try { jockeyAnalysis = await racingApiGateway.fetchTrainerJockeyAnalysis(externalId); } catch (e) {}
-
-      let horseAgeAnalysis = null;
-      try { horseAgeAnalysis = await racingApiGateway.fetchTrainerHorseAgeAnalysis(externalId); } catch (e) {}
+      const stats = summarizeResults(results);
 
       await prisma.trainer.updateMany({
         where: { id: trainerId },
         data: {
-          totalRuns,
-          wins,
-          seconds,
-          thirds,
-          fourths,
-          runsLast30d,
-          winsLast30d,
-          courseAnalysis: courseAnalysis || undefined,
-          distanceAnalysis: distanceAnalysis || undefined,
-          jockeyAnalysis: jockeyAnalysis || undefined,
-          horseAgeAnalysis: horseAgeAnalysis || undefined,
+          totalRuns: stats.total,
+          wins: stats.wins,
+          seconds: stats.seconds,
+          thirds: stats.thirds,
+          fourths: stats.fourths,
+          runsLast30d: stats.runsLast30d,
+          winsLast30d: stats.winsLast30d,
           enrichedAt: new Date(),
-          enrichedSource: "api",
+          enrichedSource: "db",
         },
       });
 
@@ -416,16 +421,16 @@ export class EnrichmentService {
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
-  // ODDS ENRICHMENT
+  // ODDS ENRICHMENT (from apihorseracing.com /v1/races/{race_id})
   // ─────────────────────────────────────────────────────────────────────────────
   static async syncOdds(raceId: string, externalId: string): Promise<boolean> {
     try {
       console.log(`[OddsSync] Syncing odds for race: ${raceId} (API ID: ${externalId})`);
 
-      const oddsData = await racingApiGateway.fetchOdds(externalId);
-      const bookmakerOdds = oddsData?.odds ?? {};
+      const raceDetails = await racingApiGateway.fetchRaceDetails(externalId);
+      const runners: any[] = Array.isArray(raceDetails?.runners) ? raceDetails.runners : [];
+      if (runners.length === 0) return false;
 
-      // Delete existing odds for this race to keep fresh
       await prisma.odds.deleteMany({ where: { raceId } });
 
       const entries = await prisma.raceEntry.findMany({
@@ -434,59 +439,51 @@ export class EnrichmentService {
       });
 
       for (const entry of entries) {
+        const extId = entry.horse.externalId;
         const horseName = entry.horse.name.trim().toLowerCase();
-        
-        // Find matching runner in odds response (key is often horse name)
-        let matchedKey = Object.keys(bookmakerOdds).find(
-          (k) => k.trim().toLowerCase() === horseName
+
+        const runner = runners.find(
+          (r) =>
+            (extId && r.horse_id?.toString() === extId) ||
+            (r.horse && r.horse.toString().trim().toLowerCase() === horseName)
         );
+        if (!runner) continue;
 
-        if (matchedKey) {
-          const runnerOdds = bookmakerOdds[matchedKey];
-          // runnerOdds is an object with bookmaker keys e.g. { "BetFair": 4.5, "William Hill": 4.0, "sp": "3/1" }
-          for (const bookie of Object.keys(runnerOdds)) {
-            let winOdds: number | null = null;
-            let sp: number | null = null;
-
-            const val = runnerOdds[bookie];
-            if (bookie === "sp") {
-              // Parse fractional SP e.g. "3/1" or "10/11"
-              if (typeof val === "string" && val.includes("/")) {
-                const [num, den] = val.split("/").map(Number);
-                if (num && den) sp = num / den + 1; // decimal SP
-              } else {
-                sp = parseFloat(val) || null;
-              }
-            } else {
-              winOdds = parseFloat(val) || null;
-            }
-
-            if (winOdds != null || sp != null) {
-              await prisma.odds.create({
-                data: {
-                  raceId,
-                  horseId: entry.horse.externalId,
-                  horseName: entry.horse.name,
-                  bookmaker: bookie,
-                  winOdds,
-                  sp,
-                  source: "theracingapi",
-                },
-              });
-
-              // Also write to history
-              await prisma.oddsHistory.create({
-                data: {
-                  raceId,
-                  horseId: entry.horse.externalId,
-                  horseName: entry.horse.name,
-                  bookmaker: bookie,
-                  winOdds,
-                },
-              });
-            }
-          }
+        const spDecimal = parseSpDecimal(runner.sp_decimal ?? runner.sp);
+        let latestMarketPrice: number | null = null;
+        if (Array.isArray(runner.price_path) && runner.price_path.length > 0) {
+          const last = runner.price_path[runner.price_path.length - 1];
+          latestMarketPrice = parseSpDecimal(last?.decimal ?? last?.price);
+        } else if (runner.price_path && typeof runner.price_path === "object") {
+          latestMarketPrice = parseSpDecimal(
+            runner.price_path.sp_decimal ?? runner.price_path.touched ?? runner.price_path.opening_decimal
+          );
         }
+
+        const winOdds = latestMarketPrice ?? spDecimal;
+        if (winOdds == null && spDecimal == null) continue;
+
+        await prisma.odds.create({
+          data: {
+            raceId,
+            horseId: entry.horse.externalId,
+            horseName: entry.horse.name,
+            bookmaker: "SP / Market",
+            winOdds,
+            sp: spDecimal,
+            source: "apihorseracing",
+          },
+        });
+
+        await prisma.oddsHistory.create({
+          data: {
+            raceId,
+            horseId: entry.horse.externalId,
+            horseName: entry.horse.name,
+            bookmaker: "SP / Market",
+            winOdds,
+          },
+        });
       }
 
       await prisma.race.update({

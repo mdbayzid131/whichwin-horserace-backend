@@ -43,7 +43,8 @@ export default {
     password: process.env.APPLE_SHARED_SECRET || process.env.APPLE_PASSWORD,
   },
   racing: {
-    apiKey: process.env.RACING_API_KEY,
+    baseUrl: process.env.RACING_API_BASE_URL || "https://api.apihorseracing.com",
+    apiKey: process.env.API_HORSE_RACING_KEY || process.env.RACING_API_KEY,
     apiSecret: process.env.RACING_API_SECRET,
   },
 };

@@ -4,28 +4,42 @@ import config from "../config/index.js";
 // ─────────────────────────────────────────────────────────────────────────────
 // RacingApiGateway
 //
-// Single responsibility: all communication with The Racing API.
-// Implements the Pro Plan endpoints for Goldentak Server.
+// Single responsibility: all communication with apihorseracing.com (Complete Plan).
 //
 // Rules:
 //  1. Never called from API Controllers or HTTP request handlers.
 //  2. Only called from BullMQ workers / sync services.
-//  3. Racing API credentials never exposed beyond this file.
-//  4. All responses normalised before returning.
+//  3. API credentials never exposed beyond this file.
+//  4. Standard { meta, data } envelope is unwrapped before returning.
 // ─────────────────────────────────────────────────────────────────────────────
 
-const RACING_API_BASE_URL = "https://api.theracingapi.com/v1";
-const DEFAULT_TIMEOUT_MS  = 12_000;
-const MAX_RETRIES          = 3;
-const INITIAL_RETRY_DELAY  = 1_000;
+const DEFAULT_BASE_URL   = "https://api.apihorseracing.com";
+const DEFAULT_TIMEOUT_MS = 15_000;
+const MAX_RETRIES        = 3;
+const INITIAL_RETRY_DELAY = 1_000;
 
-function buildAuthHeader(): string {
-  const apiKey    = config.racing.apiKey;
-  const apiSecret = config.racing.apiSecret;
-  if (!apiKey || !apiSecret) {
-    throw new Error("[RacingApiGateway] Racing API credentials not configured.");
+export interface ApiHorseRacingEnvelope<T = any> {
+  meta?: {
+    request_id?: string;
+    data_as_of?: string;
+    plan?: string;
+    window?: string;
+    date?: string;
+    meetings?: number;
+    count?: number;
+    notice?: string;
+  };
+  data: T;
+}
+
+function getApiKey(): string {
+  const apiKey = config.racing.apiKey;
+  if (!apiKey) {
+    throw new Error(
+      "[RacingApiGateway] API_HORSE_RACING_KEY (or RACING_API_KEY) is not configured."
+    );
   }
-  return `Basic ${Buffer.from(`${apiKey}:${apiSecret}`).toString("base64")}`;
+  return apiKey;
 }
 
 function retryDelay(attempt: number, jitter = true): number {
@@ -35,8 +49,7 @@ function retryDelay(attempt: number, jitter = true): number {
 
 function isRetryable(error: AxiosError): boolean {
   if (!error.response) return true; // Network error — always retry
-  // 404 = resource genuinely not found (no Pro coverage, race has no odds, etc.) — never retry
-  return [429, 503, 504].includes(error.response.status);
+  return [429, 502, 503, 504].includes(error.response.status);
 }
 
 class RacingApiGateway {
@@ -44,14 +57,14 @@ class RacingApiGateway {
 
   constructor() {
     this.client = axios.create({
-      baseURL: RACING_API_BASE_URL,
+      baseURL: config.racing.baseUrl || DEFAULT_BASE_URL,
       timeout: DEFAULT_TIMEOUT_MS,
       headers: { "Content-Type": "application/json" },
     });
 
-    // Inject auth header on every request
+    // Inject X-API-Key header on every request
     this.client.interceptors.request.use((cfg) => {
-      cfg.headers["Authorization"] = buildAuthHeader();
+      cfg.headers["X-API-Key"] = getApiKey();
       return cfg;
     });
   }
@@ -65,36 +78,28 @@ class RacingApiGateway {
 
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
       try {
-        const response = await this.client.request<T>({
+        const response = await this.client.request<ApiHorseRacingEnvelope<T> | T>({
           method,
           url,
           params,
         });
-        return response.data;
+
+        const payload = response.data as any;
+        if (payload && typeof payload === "object" && "data" in payload) {
+          return payload.data as T;
+        }
+        return payload as T;
       } catch (err: any) {
         const axiosErr = err as AxiosError;
         lastError = axiosErr;
 
-        // 401/403/422 → free tier fallback on racecards
-        if (
-          url.includes("/racecards") &&
-          !url.includes("/free") &&
-          axiosErr.response &&
-          [401, 403, 422].includes(axiosErr.response.status)
-        ) {
-          console.warn(`[RacingApiGateway] Auth failed for ${url}. Falling back to /racecards/free`);
-          try {
-            const fallback = await this.client.get<T>("/racecards/free");
-            return fallback.data;
-          } catch {
-            // Free tier also failed — fall through to retry logic
-          }
-        }
-
         if (!isRetryable(axiosErr)) {
-          // For 404, log at warn level (not error) to reduce noise
-          if (axiosErr.response?.status === 404) {
-            console.warn(`[RacingApiGateway] 404 Not Found for ${url} — skipping retries.`);
+          const status = axiosErr.response?.status;
+          if (status === 404 || status === 403 || status === 422) {
+            const errBody = (axiosErr.response?.data as any)?.error;
+            console.warn(
+              `[RacingApiGateway] ${status} for ${url}: ${errBody?.code || axiosErr.message}`
+            );
           }
           break;
         }
@@ -104,7 +109,9 @@ class RacingApiGateway {
           const bodyRetry = (axiosErr.response.data as any)?.retry_after;
           const headerRetry = (axiosErr.response.headers as any)["retry-after"];
           const retryAfter = parseInt(bodyRetry ?? headerRetry ?? "30", 10) || 30;
-          console.warn(`[RacingApiGateway] Rate limited (429). Waiting ${retryAfter}s before retrying...`);
+          console.warn(
+            `[RacingApiGateway] Rate limited (429) on ${url}. Waiting ${retryAfter}s...`
+          );
           await new Promise((r) => setTimeout(r, retryAfter * 1000));
           continue;
         }
@@ -112,175 +119,77 @@ class RacingApiGateway {
         if (attempt < MAX_RETRIES - 1) {
           const delay = retryDelay(attempt);
           console.warn(
-            `[RacingApiGateway] ${url} failed (attempt ${attempt + 1}/${MAX_RETRIES}): ${axiosErr.message}. Retrying in ${delay}ms...`
+            `[RacingApiGateway] ${url} failed (attempt ${attempt + 1}/${MAX_RETRIES}): ${axiosErr.message}. Retrying in ${Math.round(delay)}ms...`
           );
           await new Promise((r) => setTimeout(r, delay));
         }
       }
     }
 
-    const status  = lastError?.response?.status ?? 0;
+    const status = lastError?.response?.status ?? 0;
     const message = lastError?.message ?? "Unknown error";
-    // 404 = expected (no coverage on Pro plan) — warn, not error
-    if (status === 404) {
-      console.warn(`[RacingApiGateway] Not found (404) for ${url} — no Pro coverage, skipped.`);
-    } else {
+    if (status !== 404 && status !== 403) {
       console.error(`[RacingApiGateway] All retries exhausted for ${url}: ${status} ${message}`);
     }
     throw lastError ?? new Error(`Request to ${url} failed after ${MAX_RETRIES} attempts`);
   }
 
-  // ── 1. RACECARDS & RESULTS (Multi-Region Support) ──────────────────────────
+  // ── 1. REFERENCE & RACECARDS / RESULTS ───────────────────────────────────
 
-  async fetchRacecards(date?: string, region = "gb"): Promise<any> {
-    const params: any = { region };
-    if (date) params.date = date;
-    return this.request("get", "/racecards/pro", params);
+  async fetchCountries(): Promise<any[]> {
+    return this.request<any[]>("get", "/v1/countries");
   }
 
-  async fetchRacecardsForDate(date: string, region = "gb"): Promise<any> {
-    return this.request("get", "/racecards/pro", { date, region });
+  async fetchRacecardsToday(region?: string): Promise<any[]> {
+    const params = region && region !== "all" ? { region: region.toUpperCase() } : undefined;
+    return this.request<any[]>("get", "/v1/racecards/today", params);
   }
 
-  async fetchResults(date?: string, region = "gb"): Promise<any> {
-    const params: any = { region };
-    if (date) params.date = date;
-    return this.request("get", "/results", params);
+  async fetchRacecardsForDate(date: string, region?: string): Promise<any[]> {
+    const params = region && region !== "all" ? { region: region.toUpperCase() } : undefined;
+    return this.request<any[]>("get", `/v1/racecards/${date}`, params);
+  }
+
+  async fetchResults(date: string, region?: string): Promise<any[]> {
+    const params = region && region !== "all" ? { region: region.toUpperCase() } : undefined;
+    return this.request<any[]>("get", `/v1/results/${date}`, params);
+  }
+
+  async fetchRaceDetails(raceId: string): Promise<any> {
+    return this.request<any>("get", `/v1/races/${raceId}`);
   }
 
   async fetchSingleRacecard(raceId: string): Promise<any> {
-    return this.request("get", `/racecards/${raceId}/pro`);
+    return this.fetchRaceDetails(raceId);
   }
 
-  // ── 2. HORSES (Pro Plan Profile, Career Results, Distance Analysis) ────────
+  // ── 2. HORSES & PEDIGREE (BREEDING) ──────────────────────────────────────
 
   async searchHorse(name: string): Promise<any> {
-    return this.request("get", "/horses/search", { name });
+    return this.request("get", "/v1/horses/search", { name });
+  }
+
+  async fetchHorseProfile(horseId: string): Promise<any> {
+    return this.request("get", `/v1/horses/${horseId}`);
   }
 
   async fetchHorseProProfile(horseId: string): Promise<any> {
-    return this.request("get", `/horses/${horseId}/pro`);
+    return this.fetchHorseProfile(horseId);
   }
 
-  async fetchHorseResults(horseId: string, limit = 50, skip = 0): Promise<any> {
-    return this.request("get", `/horses/${horseId}/results`, { limit, skip });
+  async fetchHorsePedigree(horseId: string): Promise<any> {
+    return this.request("get", `/v1/horses/${horseId}/pedigree`);
   }
 
-  async fetchHorseDistanceTimesAnalysis(horseId: string): Promise<any> {
-    return this.request("get", `/horses/${horseId}/analysis/distance-times`);
+  async fetchHorseForm(horseId: string): Promise<any> {
+    return this.request("get", `/v1/horses/${horseId}/form`);
   }
 
-  // ── 3. JOCKEYS (Results and course/distance/trainer/owner analysis) ────────
-
-  async searchJockey(name: string): Promise<any> {
-    return this.request("get", "/jockeys/search", { name });
-  }
-
-  async fetchJockeyResults(jockeyId: string, limit = 50, skip = 0): Promise<any> {
-    return this.request("get", `/jockeys/${jockeyId}/results`, { limit, skip });
-  }
-
-  async fetchJockeyCourseAnalysis(jockeyId: string): Promise<any> {
-    return this.request("get", `/jockeys/${jockeyId}/analysis/courses`);
-  }
-
-  async fetchJockeyDistanceAnalysis(jockeyId: string): Promise<any> {
-    return this.request("get", `/jockeys/${jockeyId}/analysis/distances`);
-  }
-
-  async fetchJockeyTrainerAnalysis(jockeyId: string): Promise<any> {
-    return this.request("get", `/jockeys/${jockeyId}/analysis/trainers`);
-  }
-
-  async fetchJockeyOwnerAnalysis(jockeyId: string): Promise<any> {
-    return this.request("get", `/jockeys/${jockeyId}/analysis/owners`);
-  }
-
-  // ── 4. TRAINERS (Results and course/distance/jockey/owner analysis) ────────
-
-  async searchTrainer(name: string): Promise<any> {
-    return this.request("get", "/trainers/search", { name });
-  }
-
-  async fetchTrainerResults(trainerId: string, limit = 50, skip = 0): Promise<any> {
-    return this.request("get", `/trainers/${trainerId}/results`, { limit, skip });
-  }
-
-  async fetchTrainerCourseAnalysis(trainerId: string): Promise<any> {
-    return this.request("get", `/trainers/${trainerId}/analysis/courses`);
-  }
-
-  async fetchTrainerDistanceAnalysis(trainerId: string): Promise<any> {
-    return this.request("get", `/trainers/${trainerId}/analysis/distances`);
-  }
-
-  async fetchTrainerJockeyAnalysis(trainerId: string): Promise<any> {
-    return this.request("get", `/trainers/${trainerId}/analysis/jockeys`);
-  }
-
-  async fetchTrainerOwnerAnalysis(trainerId: string): Promise<any> {
-    return this.request("get", `/trainers/${trainerId}/analysis/owners`);
-  }
-
-  async fetchTrainerHorseAgeAnalysis(trainerId: string): Promise<any> {
-    return this.request("get", `/trainers/${trainerId}/analysis/horse-age`);
-  }
-
-  // ── 5. SIRES & DAMS & DAMSIRES (Pedigree Offspring Performance) ───────────
-
-  async searchSire(name: string): Promise<any> {
-    return this.request("get", "/sires/search", { name });
-  }
-
-  async fetchSireResults(sireId: string, limit = 100): Promise<any> {
-    return this.request("get", `/sires/${sireId}/results`, { limit });
-  }
-
-  async fetchSireDistanceAnalysis(sireId: string): Promise<any> {
-    return this.request("get", `/sires/${sireId}/analysis/distances`);
-  }
-
-  async fetchSireClassAnalysis(sireId: string): Promise<any> {
-    return this.request("get", `/sires/${sireId}/analysis/classes`);
-  }
-
-  async searchDam(name: string): Promise<any> {
-    return this.request("get", "/dams/search", { name });
-  }
-
-  async fetchDamResults(damId: string, limit = 100): Promise<any> {
-    return this.request("get", `/dams/${damId}/results`, { limit });
-  }
-
-  async fetchDamDistanceAnalysis(damId: string): Promise<any> {
-    return this.request("get", `/dams/${damId}/analysis/distances`);
-  }
-
-  async fetchDamClassAnalysis(damId: string): Promise<any> {
-    return this.request("get", `/dams/${damId}/analysis/classes`);
-  }
-
-  async searchDamSire(name: string): Promise<any> {
-    return this.request("get", "/damsires/search", { name });
-  }
-
-  async fetchDamSireResults(damSireId: string, limit = 100): Promise<any> {
-    return this.request("get", `/damsires/${damSireId}/results`, { limit });
-  }
-
-  async fetchDamSireDistanceAnalysis(damSireId: string): Promise<any> {
-    return this.request("get", `/damsires/${damSireId}/analysis/distances`);
-  }
-
-  async fetchDamSireClassAnalysis(damSireId: string): Promise<any> {
-    return this.request("get", `/damsires/${damSireId}/analysis/classes`);
-  }
-
-  // ── 6. ODDS ────────────────────────────────────────────────────────────────
-
-  async fetchOdds(raceId: string, horseId?: string): Promise<any> {
-    const url = horseId ? `/odds/${raceId}/${horseId}` : `/odds/${raceId}`;
-    return this.request("get", url);
+  // ── 3. ODDS / PRICES ─────────────────────────────────────────────────────
+  // On apihorseracing.com, SP and market price paths are returned directly
+  // inside GET /v1/races/{race_id} on each runner.
+  async fetchOdds(raceId: string): Promise<any> {
+    return this.fetchRaceDetails(raceId);
   }
 }
 
