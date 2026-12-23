@@ -8,7 +8,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-123456}
       POSTGRES_DB: ${POSTGRES_DB:-goldentak_db}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -22,7 +22,7 @@ services:
     container_name: goldentak_redis
     restart: always
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -38,7 +38,7 @@ services:
     container_name: goldentak_app
     restart: always
     ports:
-      - "5001:5001"
+      - "127.0.0.1:5001:5001"
     environment:
       - NODE_ENV=development
       - PORT=5001
@@ -52,8 +52,11 @@ services:
       - CORS_ORIGIN=${CORS_ORIGIN:-*}
       - BACKEND_URL=${BACKEND_URL:-http://localhost:5001}
       - FRONTEND_URL=${FRONTEND_URL:-http://localhost:3000}
-      - RACING_API_KEY=${RACING_API_KEY:-i89tdOwRYpbeFapUiduvyQ1C}
-      - RACING_API_SECRET=${RACING_API_SECRET:-SftrRFyNKbvugc7XcY0mCmxM}
+      - RACING_API_BASE_URL=${RACING_API_BASE_URL:-https://api.apihorseracing.com}
+      - API_HORSE_RACING_KEY=${API_HORSE_RACING_KEY}
+      - RACING_API_REGIONS=${RACING_API_REGIONS:-ALL}
+      - RACING_API_KEY=${RACING_API_KEY:-}
+      - RACING_API_SECRET=${RACING_API_SECRET:-}
       - NAME=${NAME:-Admin}
       - EMAIL=${EMAIL:-admin@gmail.com}
       - PHONE=${PHONE:-0000000000}
@@ -73,6 +76,7 @@ services:
       - APPLE_ISSUER_ID=${APPLE_ISSUER_ID}
       - APPLE_PRIVATE_KEY=${APPLE_PRIVATE_KEY}
       - APPLE_BUNDLE_ID=${APPLE_BUNDLE_ID}
+      - APPLE_SHARED_SECRET=${APPLE_SHARED_SECRET}
     depends_on:
       postgres:
         condition: service_healthy
