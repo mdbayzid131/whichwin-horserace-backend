@@ -60,8 +60,25 @@ export class EnrichmentService {
     try {
       console.log(`[Enrichment] Enriching horse: ${horseId} (API ID: ${externalId})`);
 
+      const existingHorse = await prisma.horse.findUnique({
+        where: { id: horseId },
+        select: {
+          enrichedAt: true,
+          sireName: true,
+          damName: true,
+          damSireName: true,
+          sex: true,
+        },
+      });
+
+      const enrichedRecently =
+        existingHorse?.enrichedAt &&
+        Date.now() - new Date(existingHorse.enrichedAt).getTime() < 7 * 24 * 60 * 60 * 1000;
+      const hasPedigree =
+        Boolean(existingHorse?.sireName && existingHorse?.damName && existingHorse?.damSireName);
+
       let profile: any = {};
-      if (externalId && !externalId.startsWith("horse-")) {
+      if (!enrichedRecently && externalId && !externalId.startsWith("horse-")) {
         try {
           profile = (await racingApiGateway.fetchHorseProfile(externalId)) || {};
         } catch {
@@ -70,7 +87,7 @@ export class EnrichmentService {
       }
 
       let pedigree: any = {};
-      if (externalId && !externalId.startsWith("horse-")) {
+      if (!hasPedigree && !enrichedRecently && externalId && !externalId.startsWith("horse-")) {
         try {
           pedigree = (await racingApiGateway.fetchHorsePedigree(externalId)) || {};
         } catch {
