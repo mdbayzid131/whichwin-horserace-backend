@@ -29,6 +29,7 @@ const COUNTRY_MAP: Record<string, { code: string; name: string }> = {
   jpn:  { code: "jpn", name: "Japan" },
   jp:   { code: "jpn", name: "Japan" },
   ger:  { code: "ger", name: "Germany" },
+  deu:  { code: "ger", name: "Germany" },
   de:   { code: "ger", name: "Germany" },
   chi:  { code: "chi", name: "Chile" },
   cl:   { code: "chi", name: "Chile" },
